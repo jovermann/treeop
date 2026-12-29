@@ -101,13 +101,14 @@ Local `.dirdb` files are refreshed before filtering, and directories touched by 
 
 Use `-X` or `--explore-interactive` with one or more directory roots.
 
-The explorer shows recursively calculated sizes and modification dates for files and directories. Directories and files have different colors, and the top line always shows the combined trash size.
+The explorer shows recursively calculated sizes. A directory's date is the modification date of its newest regular file anywhere below it, including hidden files, but excluding `.dirdb` and `.treedb` metadata. Directories with no regular files show their own modification date. Files show their own modification dates. Directories and files have different colors, and the top line always shows the combined trash size.
 
 - `↑`/`↓`, Page Up/Page Down: move the selection
 - `Home` (Pos 1)/`End`: jump to the first/last visible entry
 - `Space`: toggle expansion; `→` expands; `←` collapses or moves to the parent
 - `*`/Return: recursively expand/collapse the selected directory
-- `i`: show recursive file-extension counts (with underscore grouping) and human-readable approximate sizes, largest first, plus a hidden-file subtotal (including files in hidden directories). On files, show a safe ASCII text preview or a hex dump with ASCII. Previews read at most 64 KiB; arrow/page keys and Home/End scroll, `i`/Escape returns to browsing. Symlinks and special files are not read.
+- `i`: show recursive file-extension counts (with underscore grouping) and human-readable approximate sizes, largest first, plus a hidden-file subtotal (including files in hidden directories). On files, show a safe ASCII text preview or a hex dump with ASCII. Previews read at most 256 MiB and mark truncated files. Arrow/page keys and Home/End scroll; `i`/Escape returns to browsing. Symlinks and special files are not read.
+- `I`: while viewing a file, cycle through 16-byte hex rows, 32-byte wide hex rows, and printable ASCII strings of at least four characters. Switching views uses the bytes already read for the preview.
 - `+`/`-`: expand/collapse every directory
 - `d`: delete—move the selected file or directory to its root's `.treeop_trash`
 - `u`: restore the selected trash entry, or the newest entry from tree view
@@ -115,11 +116,14 @@ The explorer shows recursively calculated sizes and modification dates for files
 - `s`: cycle name, size, and date sorting
 - `o`: open the selected file in its default application using `open` on macOS or `xdg-open` on Linux
 - `H`: show/hide dotfiles without rescanning. Recursive sizes always include hidden files.
-- `/`: filter by name; `r`: rescan
+- `a`: show/hide `.dirdb` and `.treedb` files; hidden by default. This display filter does not change sizes and is separate from `H`.
+- `/`: filter by name; `R`: rescan after external changes, with progress shown in the status bar
 - `E` twice: permanently empty all per-root trash directories
 - `?`/`h`: show the detailed, scrollable key reference; `q`: quit without emptying trash
 
 The current selected path is shown directly below the title; short key help is on the bottom status bar. Undo history is persisted in each root's `.treeop_trash/entries/<unique-id>/`: `payload` contains the moved item and `original` stores its original root-relative path. History is reconstructed from these entries on startup, rather than kept in a separate stack file.
+
+Deleting and restoring items update the in-memory tree, sizes, dates, and trash views without rescanning the roots. Press `R` to pick up filesystem changes made outside the explorer.
 
 
 ## Command line options

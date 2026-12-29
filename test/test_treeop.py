@@ -56,7 +56,8 @@ def run_treeop_result(args, cwd: Path):
     )
 
 
-def run_treeop_pty(args, cwd: Path, input_after_title: bytes, columns: int = 240):
+def run_treeop_pty(args, cwd: Path, input_after_title: bytes, columns: int = 240,
+                   on_first_screen=None):
     bin_path = treeop_bin()
     if "TREEOP_BIN" not in os.environ:
         subprocess.run(["make"], cwd=cwd, check=True, capture_output=True, text=True)
@@ -92,6 +93,8 @@ def run_treeop_pty(args, cwd: Path, input_after_title: bytes, columns: int = 240
                     break
                 out.extend(chunk)
                 if (not sent) and (b"treeop interactive" in out or b"treeop explore-interactive" in out):
+                    if on_first_screen is not None:
+                        on_first_screen()
                     os.write(master_fd, input_after_title)
                     sent = True
             if proc.poll() is not None:
@@ -191,6 +194,31 @@ def test_remove_interactive_hidden_sizes_help_and_home_end(tmp_path: Path):
     assert not (tree / "visible.txt").exists()
 
 
+def test_explorer_hides_database_files_by_default_and_a_toggles(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    write_file(tree / ".dirdb", "x" * 10)
+    write_file(tree / ".treedb", "x" * 20)
+    write_file(tree / "visible.txt", "x" * 5)
+
+    initial = run_treeop_pty(["-X", str(tree)], root, b"q")
+    assert ".dirdb" not in initial
+    assert ".treedb" not in initial
+    assert "visible.txt" in initial
+    assert "35 bytes" in initial
+
+    shown = run_treeop_pty(["-X", str(tree)], root, b"aq")
+    assert ".dirdb" in shown
+    assert ".treedb" in shown
+    assert "Database files shown" in shown
+
+    toggled = run_treeop_pty(["-X", str(tree)], root, b"aaq")
+    final_screen = toggled.rsplit("\x1b[H\x1b[2J", 1)[1]
+    assert ".dirdb" not in final_screen
+    assert ".treedb" not in final_screen
+    assert "Database files hidden" in final_screen
+
+
 def test_remove_interactive_statistics_and_recursive_return(tmp_path: Path):
     root = Path(__file__).resolve().parents[1]
     tree = tmp_path / "tree"
@@ -207,6 +235,98 @@ def test_remove_interactive_statistics_and_recursive_return(tmp_path: Path):
     # Root started expanded: Return collapses recursively, another Return expands all.
     out = run_treeop_pty(["--explore-interactive", str(tree)], root, b"\r\rq")
     assert "big.bin" in out
+
+
+def test_explorer_delete_keeps_cached_tree_until_refresh(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    write_file(tree / "remove.txt", "remove")
+    later = tree / "added-after-scan.txt"
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"\033[Bdq",
+                          on_first_screen=lambda: write_file(later, "later"))
+    assert later.exists()
+    assert not (tree / "remove.txt").exists()
+    assert "added-after-scan.txt" not in out
+
+    later_on_undo = tree / "added-after-undo-scan.txt"
+    out = run_treeop_pty(["-X", str(tree)], root, b"uq",
+                          on_first_screen=lambda: write_file(later_on_undo, "later"))
+    assert (tree / "remove.txt").exists()
+    assert later_on_undo.exists()
+    assert "added-after-undo-scan.txt" not in out
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"q")
+    assert "added-after-scan.txt" in out
+    assert "added-after-undo-scan.txt" in out
+
+
+def test_explorer_rescan_shows_progress_and_external_changes(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    old = tree / "moved-out.txt"
+    new = tree / "moved-in.txt"
+    write_file(old, "old")
+
+    def change_tree():
+        old.unlink()
+        write_file(new, "new")
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"Rq", on_first_screen=change_tree)
+    final_screen = out.rsplit("\x1b[H\x1b[2J", 1)[1]
+    assert "Rescanning [" in out
+    assert "100%" in out
+    assert "Refreshed" in final_screen
+    assert "moved-in.txt" in final_screen
+    assert "moved-out.txt" not in final_screen
+
+
+def test_explorer_lowercase_r_does_not_rescan(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    write_file(tree / "original.txt", "old")
+    added = tree / "added.txt"
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"rq",
+                          on_first_screen=lambda: write_file(added, "new"))
+    assert added.exists()
+    assert "added.txt" not in out
+    assert "Rescanning [" not in out
+
+
+def test_explorer_directory_dates_follow_newest_descendant_file(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    newest = tree / "with-files" / "nested" / "newest.txt"
+    older = tree / "with-files" / "older.txt"
+    empty = tree / "empty"
+    write_file(newest, "new")
+    write_file(older, "old")
+    empty.mkdir()
+    write_file(tree / "with-files" / ".dirdb", "cache")
+    write_file(empty / ".dirdb", "cache")
+
+    def set_date(path: Path, year: int):
+        timestamp = datetime(year, 6, 15, 12).timestamp()
+        os.utime(path, (timestamp, timestamp))
+
+    set_date(newest, 2022)
+    set_date(older, 2020)
+    set_date(tree / "with-files" / ".dirdb", 2025)
+    set_date(empty / ".dirdb", 2025)
+    set_date(tree / "with-files" / "nested", 2024)
+    set_date(tree / "with-files", 2024)
+    set_date(empty, 2023)
+    set_date(tree, 2024)
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"+q")
+    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out)
+    rows = plain.splitlines()
+    for name in (str(tree), "with-files", "nested"):
+        assert any(re.search(rf"{re.escape(name)}\s+\d+ bytes\s+2022-06-15 12:00$", row)
+                   for row in rows)
+    assert any(re.search(r"empty\s+\d+ bytes\s+2023-06-15 12:00$", row)
+               for row in rows)
 
 
 def test_explorer_statistics_human_sizes_and_grouped_counts(tmp_path: Path):
@@ -333,7 +453,48 @@ def test_remove_interactive_safe_file_previews(tmp_path: Path):
     assert "|..ABC..|" in out
     (tree / "text.txt").write_bytes(b"x" * 70000)
     out = run_treeop_pty(["--explore-interactive", str(tree)], root, b"\033[Biq")
-    assert "truncated at 64 KiB" in out
+    assert "Showing 70000 bytes" in out
+    assert "truncated" not in out
+
+
+def test_explorer_preview_cycles_hex_wide_hex_and_strings(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "binary.dat").write_bytes(bytes(range(32)) + b"\0HELLO_WORLD\0abc\0")
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"\033[BiIIIq")
+    assert out.count("HEX PREVIEW") >= 3
+    assert "WIDE HEX PREVIEW" in out
+    assert "STRINGS PREVIEW" in out
+    strings_screen = out.split("STRINGS PREVIEW", 1)[1].split("HEX PREVIEW", 1)[0]
+    strings_screen = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", strings_screen)
+    assert re.search(r"(?m)^HELLO_WORLD\s*$", strings_screen)
+    assert "00000021" not in strings_screen
+    assert "abc" not in strings_screen
+
+
+def test_explorer_strings_preview_scrolls_past_sparse_index(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    content = b"\0" + b"\0".join(f"word{index:04d}".encode() for index in range(1100))
+    (tree / "many-strings.dat").write_bytes(content)
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"\033[BiII\033[Fq")
+    assert "STRINGS PREVIEW" in out
+    assert "word1099" in out
+
+
+def test_explorer_preview_marks_256_mib_truncation(tmp_path: Path):
+    root = Path(__file__).resolve().parents[1]
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    with (tree / "large.dat").open("wb") as stream:
+        stream.truncate(256 * 1024 * 1024 + 1)
+
+    out = run_treeop_pty(["-X", str(tree)], root, b"\033[Biq")
+    assert "Showing 268435456 bytes (truncated at 256 MiB; file continues)" in out
 
 
 def treedb_images(path: Path):

@@ -39,7 +39,8 @@ struct Node
     fs::path relativePath;
     std::string name;
     uint64_t size{};
-    fs::file_time_type date{};
+    std::optional<fs::file_time_type> date;
+    bool dateFromFile{};
     bool directory{};
     bool regular{};
     bool symlink{};
@@ -58,7 +59,7 @@ struct TrashRecord
     fs::path payload;
     fs::path originalRelative;
     uint64_t size{};
-    fs::file_time_type date{};
+    std::optional<fs::file_time_type> date;
     bool directory{};
     std::string id;
     bool symlink{};
@@ -68,16 +69,18 @@ struct TrashRecord
 
 enum class ViewMode { Tree, Undo, Trash };
 enum class SortMode { Name, Size, Date };
+enum class PreviewMode { Text, Hex, WideHex, Strings };
 
 std::string safe(const fs::path& path)
 {
     return ut1::escapeTerminalText(path.string());
 }
 
-std::string formatDate(fs::file_time_type time)
+std::string formatDate(std::optional<fs::file_time_type> time)
 {
+    if (!time) return std::string(16, ' ');
     auto systemTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        decltype(time)::clock::to_sys(time));
+        fs::file_time_type::clock::to_sys(*time));
     std::time_t value = std::chrono::system_clock::to_time_t(systemTime);
     std::tm tm{};
 #ifdef _WIN32
@@ -133,13 +136,27 @@ public:
             int key = ut1::tui::readKey();
             if (showDetails)
             {
-                if (key == 'i' || key == 27) showDetails = false;
+                if (key == 'i' || key == 27)
+                {
+                    showDetails = false;
+                    previewMode.reset();
+                    std::string().swap(previewBytes);
+                    std::vector<PreviewCheckpoint>().swap(previewCheckpoints);
+                }
+                else if (key == 'I' && previewMode)
+                {
+                    if (*previewMode == PreviewMode::Hex) previewMode = PreviewMode::WideHex;
+                    else if (*previewMode == PreviewMode::WideHex) previewMode = PreviewMode::Strings;
+                    else previewMode = PreviewMode::Hex;
+                    detailScroll = 0;
+                    renderPreview();
+                }
                 else if (key == ut1::tui::keyUp && detailScroll) detailScroll--;
                 else if (key == ut1::tui::keyDown) detailScroll++;
                 else if (key == ut1::tui::keyPageUp) detailScroll = detailScroll > pageSize() ? detailScroll - pageSize() : 0;
                 else if (key == ut1::tui::keyPageDown) detailScroll += pageSize();
                 else if (key == ut1::tui::keyHome) detailScroll = 0;
-                else if (key == ut1::tui::keyEnd) detailScroll = detailLines.size();
+                else if (key == ut1::tui::keyEnd) detailScroll = previewMode ? previewLineCount() : detailLines.size();
                 else if (key == 'q' || key == 'Q' || key == 3 || key < 0) done = true;
                 continue;
             }
@@ -185,8 +202,9 @@ public:
             case 's': case 'S': cycleSort(); break;
             case 'o': case 'O': openSelected(); break;
             case 'H': showHidden = !showHidden; status = showHidden ? "Hidden files shown" : "Hidden files hidden (sizes unchanged)"; break;
+            case 'a': showDbFiles = !showDbFiles; status = showDbFiles ? "Database files shown" : "Database files hidden (sizes unchanged)"; break;
             case '/': readSearch(); break;
-            case 'r': case 'R': refresh(); status = "Refreshed"; break;
+            case 'R': rescan(); break;
             case '?': case 'h': showHelp = true; helpScroll = 0; break;
             case 'E': emptyTrash(); break;
             default: break;
@@ -206,6 +224,7 @@ private:
     size_t selected{};
     size_t scroll{};
     bool showHidden{true};
+    bool showDbFiles{};
     bool quitRequested{};
     bool showHelp{};
     size_t helpScroll{};
@@ -213,12 +232,58 @@ private:
     size_t detailScroll{};
     std::string detailTitle;
     std::vector<std::string> detailLines;
+    std::optional<PreviewMode> previewMode;
+    std::string previewBytes;
+    bool previewTruncated{};
+    bool previewReadError{};
+    struct PreviewRow { uint32_t offset, length; };
+    struct PreviewCursor { uint32_t offset{}, runEnd{}; };
+    struct PreviewCheckpoint { PreviewRow row; PreviewCursor after; };
+    std::vector<PreviewCheckpoint> previewCheckpoints;
+    size_t previewRowCount{};
+    size_t previewWrap{};
     std::vector<pid_t> openers;
     bool confirmEmpty{};
     std::string search;
     std::string status;
     uint64_t trashBytes{};
     uint64_t idCounter{};
+    size_t scannedNodes{};
+    size_t previousScanNodes{};
+    bool progressActive{};
+    std::chrono::steady_clock::time_point lastProgressPaint{};
+
+    void paintRescanProgress(bool complete = false, bool force = false)
+    {
+        auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastProgressPaint < std::chrono::milliseconds(75)) return;
+        lastProgressPaint = now;
+        size_t width = ut1::tui::terminalWidth();
+        size_t barWidth = std::min<size_t>(24, width > 45 ? width - 45 : 5);
+        size_t percent = complete ? 100 : std::min<size_t>(99,
+            previousScanNodes ? scannedNodes * 100 / previousScanNodes : 0);
+        size_t filled = complete ? barWidth : barWidth * percent / 100;
+        std::string line = " Rescanning [" + std::string(filled, '#')
+            + std::string(barWidth - filled, '.') + "] "
+            + (complete ? "" : "~") + std::to_string(percent) + "%  "
+            + ut1::formatU64WithUnderscores(scannedNodes) + " entries";
+        size_t statusRow = std::max<size_t>(1, ut1::tui::terminalHeight() - 1);
+        std::cout << "\033[s\033[" << statusRow << ";1H\033[2K"
+                  << ut1::tui::ansiGray << ut1::tui::fitTerminalLine(line, width > 1 ? width - 1 : 1)
+                  << ut1::tui::ansiReset << "\033[u" << std::flush;
+    }
+
+    void rescan()
+    {
+        progressActive = true;
+        lastProgressPaint = {};
+        scannedNodes = 0;
+        paintRescanProgress(false, true);
+        refresh();
+        progressActive = false;
+        paintRescanProgress(true, true);
+        status = "Refreshed " + ut1::formatU64WithUnderscores(scannedNodes) + " entries";
+    }
 
     static bool hidden(const fs::path& path)
     {
@@ -226,8 +291,16 @@ private:
         return !name.empty() && name[0] == '.';
     }
 
+    static bool databaseFile(const fs::path& relative, bool directory)
+    {
+        fs::path name = relative.filename();
+        return !directory && (name == ".dirdb" || name == ".treedb");
+    }
+
     Node scanNode(size_t rootIndex, const fs::path& path, const fs::path& relative, bool isRoot)
     {
+        scannedNodes++;
+        if (progressActive) paintRescanProgress();
         Node node;
         node.rootIndex = rootIndex;
         node.path = path;
@@ -245,14 +318,10 @@ private:
             if (ec) node.linkTarget = "(unreadable target)";
             node.linkOk = fs::exists(fs::status(path, ec));
         }
-        node.date = fs::last_write_time(path, ec);
-        if (ec)
-        {
-            node.date = fs::file_time_type{};
-            ec.clear();
-        }
         if (!node.directory)
         {
+            node.date = fs::last_write_time(path, ec);
+            if (ec) { node.date = fs::file_time_type{}; ec.clear(); }
             if (fs::is_regular_file(fileStatus))
             {
                 node.size = fs::file_size(path, ec);
@@ -270,15 +339,32 @@ private:
             {
                 Node child = scanNode(rootIndex, childPath, relative / childPath.filename(), false);
                 node.size = addSaturating(node.size, child.size);
+                if ((child.dateFromFile || (child.regular && childName != ".dirdb" && childName != ".treedb"))
+                    && child.date && (!node.date || *child.date > *node.date))
+                {
+                    node.date = child.date;
+                    node.dateFromFile = true;
+                }
                 node.children.push_back(std::move(child));
             }
             it.increment(ec);
         }
-        sortChildren(node);
+        if (!node.date)
+        {
+            node.date = fs::last_write_time(path, ec);
+            if (ec) node.date.reset();
+        }
+        sortDirectChildren(node);
         return node;
     }
 
     void sortChildren(Node& node)
+    {
+        sortDirectChildren(node);
+        for (auto& child : node.children) sortChildren(child);
+    }
+
+    void sortDirectChildren(Node& node)
     {
         std::sort(node.children.begin(), node.children.end(), [&](const Node& a, const Node& b)
         {
@@ -300,10 +386,6 @@ private:
             std::transform(bn.begin(), bn.end(), bn.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return an < bn;
         });
-        for (auto& child : node.children)
-        {
-            sortChildren(child);
-        }
     }
 
     fs::path entriesDir(size_t rootIndex) const
@@ -340,7 +422,9 @@ private:
     void loadRecords()
     {
         records.clear();
+        trashNodes.clear();
         trashBytes = 0;
+        std::vector<std::pair<TrashRecord, Node>> entries;
         for (size_t rootIndex = 0; rootIndex < roots.size(); rootIndex++)
         {
             fs::path dir = entriesDir(rootIndex);
@@ -368,10 +452,13 @@ private:
                         if (safeRelative && ut1::fsExists(payload))
                         {
                             Node payloadNode = scanNode(rootIndex, payload, original, false);
-                            records.push_back(TrashRecord{rootIndex, it->path(), payload, original,
+                            TrashRecord record{rootIndex, it->path(), payload, original,
                                 payloadNode.size, payloadNode.date, payloadNode.directory,
-                                it->path().filename().string(), payloadNode.symlink, payloadNode.linkOk, payloadNode.linkTarget});
+                                it->path().filename().string(), payloadNode.symlink, payloadNode.linkOk, payloadNode.linkTarget};
+                            payloadNode.name = "[" + roots[rootIndex].filename().string() + "] " + original.string();
+                            payloadNode.root = true;
                             trashBytes = addSaturating(trashBytes, payloadNode.size);
+                            entries.emplace_back(std::move(record), std::move(payloadNode));
                         }
                     }
                     catch (const std::exception&)
@@ -382,26 +469,22 @@ private:
                 it.increment(ec);
             }
         }
-        std::sort(records.begin(), records.end(), [](const TrashRecord& a, const TrashRecord& b)
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b)
         {
-            return a.id > b.id;
+            return a.first.id > b.first.id;
         });
-    }
-
-    void buildTrashNodes()
-    {
-        trashNodes.clear();
-        for (const auto& record : records)
+        records.reserve(entries.size());
+        trashNodes.reserve(entries.size());
+        for (auto& [record, node] : entries)
         {
-            Node node = scanNode(record.rootIndex, record.payload, record.originalRelative, false);
-            node.name = "[" + roots[record.rootIndex].filename().string() + "] " + record.originalRelative.string();
-            node.root = true;
+            records.push_back(std::move(record));
             trashNodes.push_back(std::move(node));
         }
     }
 
     void refresh()
     {
+        scannedNodes = 0;
         std::vector<std::string> expanded;
         collectExpanded(treeNodes, expanded);
         treeNodes.clear();
@@ -412,7 +495,7 @@ private:
         }
         restoreExpanded(treeNodes, expanded);
         loadRecords();
-        buildTrashNodes();
+        previousScanNodes = scannedNodes;
         selected = 0;
         scroll = 0;
     }
@@ -456,6 +539,7 @@ private:
     {
         for (auto& node : nodes)
         {
+            if (!showDbFiles && databaseFile(node.relativePath, node.directory)) continue;
             if (!showHidden && !node.root && hidden(node.path)) continue;
             node.displayDepth = depth;
             if (matchesSearch(node))
@@ -485,6 +569,7 @@ private:
         {
             for (size_t i = 0; i < records.size(); i++)
             {
+                if (!showDbFiles && databaseFile(records[i].originalRelative, records[i].directory)) continue;
                 std::string name = records[i].originalRelative.string();
                 if (search.empty() || name.find(search) != std::string::npos)
                 {
@@ -554,9 +639,11 @@ private:
             "s        Cycle name, largest-size-first, and newest-date-first sorting.",
             "o        Open the selected file in its default application (open/xdg-open).",
             "H        Show/hide dotfiles without rescanning; all sizes include hidden files.",
+            "a        Show/hide .dirdb and .treedb files; hidden by default; sizes unchanged.",
             "i        Show recursive extension statistics, or a safe text/hex file preview.",
+            "I        In a file preview, cycle through hex, wide hex, and printable strings.",
             "/        Enter a filename filter; Enter accepts it and Escape clears it.",
-            "r        Rescan the filesystem and recalculate sizes, including hidden files.",
+            "R        Rescan after external changes; show progress while updating the tree.",
             "E        Press twice consecutively to permanently empty trash in ALL roots.",
             "?        Open/close this help; arrow/page keys scroll the help text.",
             "h        Alias for ?: open/close the detailed key reference.",
@@ -631,19 +718,147 @@ private:
 #endif
     }
 
+    std::optional<PreviewRow> nextPreviewRow(PreviewCursor& cursor) const
+    {
+        size_t size = previewBytes.size();
+        if (*previewMode == PreviewMode::Text)
+        {
+            if (cursor.offset >= size) return std::nullopt;
+            size_t start = cursor.offset, columns = 0;
+            while (cursor.offset < size)
+            {
+                unsigned char c = static_cast<unsigned char>(previewBytes[cursor.offset]);
+                if (c == '\n')
+                {
+                    PreviewRow row{static_cast<uint32_t>(start), static_cast<uint32_t>(cursor.offset - start)};
+                    cursor.offset++;
+                    return row;
+                }
+                size_t tokenWidth = c >= 32 && c < 127 ? 1 : (c == '\t' || c == '\r' ? 2 : 4);
+                if (columns && columns + tokenWidth > previewWrap)
+                    return PreviewRow{static_cast<uint32_t>(start), static_cast<uint32_t>(cursor.offset - start)};
+                columns += tokenWidth;
+                cursor.offset++;
+            }
+            return PreviewRow{static_cast<uint32_t>(start), static_cast<uint32_t>(cursor.offset - start)};
+        }
+        while (cursor.offset < size)
+        {
+            if (cursor.offset < cursor.runEnd)
+            {
+                size_t length = std::min(previewWrap, static_cast<size_t>(cursor.runEnd - cursor.offset));
+                PreviewRow row{cursor.offset, static_cast<uint32_t>(length)};
+                cursor.offset += static_cast<uint32_t>(length);
+                return row;
+            }
+            size_t start = cursor.offset;
+            while (cursor.offset < size && static_cast<unsigned char>(previewBytes[cursor.offset]) >= 32
+                && static_cast<unsigned char>(previewBytes[cursor.offset]) <= 126) cursor.offset++;
+            if (cursor.offset - start >= 4)
+            {
+                cursor.runEnd = cursor.offset;
+                cursor.offset = static_cast<uint32_t>(start);
+                continue;
+            }
+            if (cursor.offset == start) cursor.offset++;
+        }
+        return std::nullopt;
+    }
+
+    void renderPreview()
+    {
+        previewCheckpoints.clear();
+        previewRowCount = 0;
+        if (*previewMode == PreviewMode::Hex) detailTitle = "HEX PREVIEW";
+        else if (*previewMode == PreviewMode::WideHex) detailTitle = "WIDE HEX PREVIEW";
+        else if (*previewMode == PreviewMode::Strings) detailTitle = "STRINGS PREVIEW";
+        else detailTitle = "TEXT PREVIEW (SAFE ASCII)";
+
+        if (*previewMode == PreviewMode::Text || *previewMode == PreviewMode::Strings)
+        {
+            size_t width = ut1::tui::terminalWidth();
+            previewWrap = std::max<size_t>(4, width > 1 ? width - 1 : 1);
+            PreviewCursor cursor;
+            while (auto row = nextPreviewRow(cursor))
+            {
+                if (previewRowCount % 1024 == 0) previewCheckpoints.push_back({*row, cursor});
+                previewRowCount++;
+            }
+        }
+    }
+
+    size_t previewLineCount() const
+    {
+        size_t rows = *previewMode == PreviewMode::Hex ? (previewBytes.size() + 15) / 16
+            : *previewMode == PreviewMode::WideHex ? (previewBytes.size() + 31) / 32
+            : previewRowCount;
+        return 2 + std::max<size_t>(1, rows) + (previewReadError ? 1 : 0);
+    }
+
+    std::string previewLine(size_t index) const
+    {
+        if (index == 0)
+            return " Showing " + std::to_string(previewBytes.size()) + " bytes"
+                + (previewTruncated ? " (truncated at 256 MiB; file continues)" : "");
+        if (index == 1) return "";
+        if (previewReadError && index + 1 == previewLineCount()) return " Read error: preview may be incomplete.";
+        index -= 2;
+        if (previewBytes.empty()) return " (empty file)";
+        if (*previewMode == PreviewMode::Strings && previewRowCount == 0) return " (no printable strings of 4+ characters)";
+
+        const char* hex = "0123456789abcdef";
+        if (*previewMode == PreviewMode::Hex || *previewMode == PreviewMode::WideHex)
+        {
+            size_t rowWidth = *previewMode == PreviewMode::Hex ? 16 : 32;
+            size_t offset = index * rowWidth;
+            std::ostringstream line;
+            line << std::hex << std::setfill('0') << std::setw(8) << offset << "  ";
+            std::string ascii;
+            for (size_t i = 0; i < rowWidth; i++)
+            {
+                if (offset + i < previewBytes.size())
+                {
+                    unsigned char c = static_cast<unsigned char>(previewBytes[offset + i]);
+                    line << hex[c >> 4] << hex[c & 15] << ' ';
+                    ascii += c >= 32 && c < 127 ? static_cast<char>(c) : '.';
+                }
+                else line << "   ";
+            }
+            line << " |" << ascii << '|';
+            return line.str();
+        }
+        const PreviewCheckpoint& checkpoint = previewCheckpoints[index / 1024];
+        PreviewRow row = checkpoint.row;
+        PreviewCursor cursor = checkpoint.after;
+        for (size_t i = index % 1024; i > 0; i--) row = *nextPreviewRow(cursor);
+        if (*previewMode == PreviewMode::Strings)
+            return previewBytes.substr(row.offset, row.length);
+        std::string line;
+        for (size_t i = row.offset; i < static_cast<size_t>(row.offset) + row.length; i++)
+        {
+            unsigned char c = static_cast<unsigned char>(previewBytes[i]);
+            if (c >= 32 && c < 127) line += static_cast<char>(c);
+            else if (c == '\t') line += "\\t";
+            else if (c == '\r') line += "\\r";
+            else { line += "\\x"; line += hex[c >> 4]; line += hex[c & 15]; }
+        }
+        return line;
+    }
+
     void openDetails()
     {
-        std::optional<Node> undoNode;
         Node* node = selectedNode();
         if (mode == ViewMode::Undo && selected < visibleUndo.size())
         {
-            const auto& record = records[visibleUndo[selected]];
-            undoNode = scanNode(record.rootIndex, record.payload, record.originalRelative, false);
-            node = &*undoNode;
+            node = &trashNodes[visibleUndo[selected]];
         }
         if (!node) return;
         detailLines.clear();
         detailScroll = 0;
+        previewMode.reset();
+        previewBytes.clear();
+        previewCheckpoints.clear();
+        previewRowCount = 0;
         if (node->directory)
         {
             detailTitle = "DIRECTORY STATISTICS";
@@ -710,67 +925,30 @@ private:
                 if (!input) detailLines.push_back(" Cannot open file for reading.");
                 else
                 {
-                    constexpr size_t limit = 64 * 1024;
-                    std::string bytes(limit + 1, '\0');
-                    input.read(bytes.data(), bytes.size());
-                    bytes.resize(static_cast<size_t>(input.gcount()));
-                    bool truncated = bytes.size() > limit;
-                    if (truncated) bytes.resize(limit);
+                    constexpr size_t limit = 256 * 1024 * 1024;
+                    previewBytes.reserve(static_cast<size_t>(std::min<uint64_t>(node->size, limit)) + 1);
+                    char buffer[1024 * 1024];
+                    while (previewBytes.size() <= limit && input)
+                    {
+                        size_t length = std::min(sizeof(buffer), limit + 1 - previewBytes.size());
+                        input.read(buffer, static_cast<std::streamsize>(length));
+                        size_t read = static_cast<size_t>(input.gcount());
+                        previewBytes.append(buffer, read);
+                        if (read < length) break;
+                    }
+                    previewReadError = input.bad();
+                    previewTruncated = previewBytes.size() > limit;
+                    if (previewTruncated) previewBytes.resize(limit);
                     size_t controls = 0;
                     bool binary = false;
-                    for (unsigned char c : bytes)
+                    for (unsigned char c : previewBytes)
                     {
                         if (c == 0) binary = true;
                         if (c < 32 && c != '\n' && c != '\r' && c != '\t' && c != 27) controls++;
                     }
-                    binary = binary || (!bytes.empty() && controls * 100 > bytes.size());
-                    detailTitle = binary ? "HEX PREVIEW" : "TEXT PREVIEW (SAFE ASCII)";
-                    detailLines.push_back(" Showing " + std::to_string(bytes.size()) + " bytes"
-                        + (truncated ? " (truncated at 64 KiB)" : ""));
-                    detailLines.push_back("");
-                    const char* hex = "0123456789abcdef";
-                    if (binary)
-                    {
-                        for (size_t offset = 0; offset < bytes.size(); offset += 16)
-                        {
-                            std::ostringstream line;
-                            line << std::hex << std::setfill('0') << std::setw(8) << offset << "  ";
-                            std::string ascii;
-                            for (size_t i = 0; i < 16; i++)
-                            {
-                                if (offset + i < bytes.size())
-                                {
-                                    unsigned char c = bytes[offset + i];
-                                    line << hex[c >> 4] << hex[c & 15] << ' ';
-                                    ascii += c >= 32 && c < 127 ? static_cast<char>(c) : '.';
-                                }
-                                else line << "   ";
-                            }
-                            line << " |" << ascii << '|';
-                            detailLines.push_back(line.str());
-                        }
-                    }
-                    else
-                    {
-                        std::string line;
-                        // Wrap long text lines to keep the entire bounded preview accessible.
-                        size_t terminalWidth = ut1::tui::terminalWidth();
-                        size_t wrap = std::max<size_t>(4, terminalWidth > 1 ? terminalWidth - 1 : 1);
-                        for (unsigned char c : bytes)
-                        {
-                            if (c == '\n') { detailLines.push_back(line); line.clear(); continue; }
-                            std::string token;
-                            if (c >= 32 && c < 127) token += static_cast<char>(c);
-                            else if (c == '\t') token = "\\t";
-                            else if (c == '\r') token = "\\r";
-                            else { token = "\\x"; token += hex[c >> 4]; token += hex[c & 15]; }
-                            if (line.size() + token.size() > wrap) { detailLines.push_back(line); line.clear(); }
-                            line += token;
-                        }
-                        if (!line.empty()) detailLines.push_back(line);
-                    }
-                    if (bytes.empty()) detailLines.push_back(" (empty file)");
-                    if (input.bad()) detailLines.push_back(" Read error: preview may be incomplete.");
+                    binary = binary || (!previewBytes.empty() && controls * 100 > previewBytes.size());
+                    previewMode = binary ? PreviewMode::Hex : PreviewMode::Text;
+                    renderPreview();
                 }
             }
         }
@@ -797,13 +975,15 @@ private:
 
         const auto& help = helpLines();
         if (showHelp) helpScroll = std::min(helpScroll, help.size() > height ? help.size() - height : 0);
-        if (showDetails) detailScroll = std::min(detailScroll, detailLines.size() > height ? detailLines.size() - height : 0);
+        size_t detailCount = previewMode ? previewLineCount() : detailLines.size();
+        if (showDetails) detailScroll = std::min(detailScroll, detailCount > height ? detailCount - height : 0);
 
         for (size_t row = 0; row < height; row++)
         {
             if (showDetails)
             {
-                std::string line = detailScroll + row < detailLines.size() ? detailLines[detailScroll + row] : "";
+                std::string line = detailScroll + row < detailCount
+                    ? (previewMode ? previewLine(detailScroll + row) : detailLines[detailScroll + row]) : "";
                 std::cout << ut1::tui::ansiBrightCyan << ut1::tui::fitTerminalLine(line, width)
                           << ut1::tui::ansiReset << "\n";
                 continue;
@@ -862,14 +1042,16 @@ private:
                   << ut1::tui::ansiReset << "\n";
         std::cout << ut1::tui::ansiBlackOnCyan
                   << ut1::tui::fitTerminalLine(showDetails
-                      ? " Up/Down/PgUp/PgDn: scroll  Home/End: first/last  i/Esc: close  q: quit"
+                      ? (previewMode
+                          ? " Up/Down/PgUp/PgDn: scroll  Home/End: first/last  I: hex/wide/strings  i/Esc: close  q: quit"
+                          : " Up/Down/PgUp/PgDn: scroll  Home/End: first/last  i/Esc: close  q: quit")
                       : showHelp
                       ? " Up/Down/PgUp/PgDn: scroll help  Home/End: first/last  h/?: close  q: quit"
-                      : " Up/Down: select  Space: expand  Return/*: recursive  s: sort  o: open  i: info  d: delete  u: undo  H: hidden  h/?: help  q: quit", width)
+                      : " Up/Down: select  a: db files  R: rescan  Space: expand  Return/*: recursive  s: sort  o: open  i: info  d: delete  u: undo  H: hidden  h/?: help  q: quit", width)
                   << ut1::tui::ansiReset << std::flush;
     }
 
-    static void appendColumns(std::string& line, uint64_t size, fs::file_time_type date, size_t width, bool symlink = false, bool linkOk = false)
+    static void appendColumns(std::string& line, uint64_t size, std::optional<fs::file_time_type> date, size_t width, bool symlink = false, bool linkOk = false)
     {
         std::string suffix = "  " + (symlink ? std::string(linkOk ? "symlink (OK)" : "symlink (broken)") : ut1::getApproxSizeStr(size, 2, true, false)) + "  " + formatDate(date);
         if (width > suffix.size())
@@ -954,12 +1136,77 @@ private:
         return std::to_string(ticks) + "-" + std::to_string(getpid()) + "-" + std::to_string(idCounter++);
     }
 
-    static void invalidateDirDb(const fs::path& directory)
+    static bool invalidateDirDb(const fs::path& directory)
     {
-        if (ut1::isNetworkFilesystem(directory)) return;
+        if (ut1::isNetworkFilesystem(directory)) return false;
         std::error_code ec;
         fs::path dbPath = directory / ".dirdb";
-        if (ut1::fsExists(dbPath)) fs::remove(dbPath, ec);
+        return ut1::fsExists(dbPath) && fs::remove(dbPath, ec);
+    }
+
+    Node* cachedDirectory(size_t rootIndex, const fs::path& relative)
+    {
+        if (rootIndex >= treeNodes.size()) return nullptr;
+        Node* directory = &treeNodes[rootIndex];
+        for (const auto& component : relative)
+        {
+            if (component == ".") continue;
+            auto it = std::find_if(directory->children.begin(), directory->children.end(),
+                [&](const Node& child) { return child.directory && child.path.filename() == component; });
+            if (it == directory->children.end()) return nullptr;
+            directory = &*it;
+        }
+        return directory;
+    }
+
+    void updateCachedAncestors(size_t rootIndex, fs::path relativeDirectory)
+    {
+        for (;;)
+        {
+            Node* directory = cachedDirectory(rootIndex, relativeDirectory);
+            if (!directory) break;
+            directory->size = 0;
+            directory->date.reset();
+            directory->dateFromFile = false;
+            for (const auto& child : directory->children)
+            {
+                directory->size = addSaturating(directory->size, child.size);
+                if ((child.dateFromFile || (child.regular && child.name != ".dirdb" && child.name != ".treedb"))
+                    && child.date && (!directory->date || *child.date > *directory->date))
+                {
+                    directory->date = child.date;
+                    directory->dateFromFile = true;
+                }
+            }
+            if (!directory->date)
+            {
+                std::error_code ec;
+                directory->date = fs::last_write_time(directory->path, ec);
+                if (ec) directory->date.reset();
+            }
+            if (sortMode != SortMode::Name) sortDirectChildren(*directory);
+            if (relativeDirectory.empty()) break;
+            relativeDirectory = relativeDirectory.parent_path();
+        }
+    }
+
+    static void rebaseNode(Node& node, const fs::path& path, const fs::path& relative)
+    {
+        node.path = path;
+        node.relativePath = relative;
+        for (auto& child : node.children)
+            rebaseNode(child, path / child.name, relative / child.name);
+    }
+
+    void eraseCachedFile(size_t rootIndex, const fs::path& relative)
+    {
+        Node* parent = cachedDirectory(rootIndex, relative.parent_path());
+        if (!parent) return;
+        auto it = std::find_if(parent->children.begin(), parent->children.end(),
+            [&](const Node& child) { return child.path.filename() == relative.filename(); });
+        if (it == parent->children.end()) return;
+        parent->children.erase(it);
+        updateCachedAncestors(rootIndex, relative.parent_path());
     }
 
     void removeSelected()
@@ -1000,7 +1247,8 @@ private:
         }
         // A live edit must not leave an aggregate snapshot claiming old content.
         fs::path snapshot = roots[node->rootIndex] / ".treedb";
-        if (node->path != snapshot) fs::remove(snapshot, ec);
+        bool removedSnapshot = false;
+        if (node->path != snapshot) removedSnapshot = fs::remove(snapshot, ec);
         if (ec)
         {
             fs::remove_all(entryDir);
@@ -1014,9 +1262,35 @@ private:
             status = "Move to trash failed: " + ec.message();
             return;
         }
-        if (!node->directory) invalidateDirDb(node->path.parent_path());
-        status = "Trashed " + safe(node->relativePath);
-        refresh();
+        size_t rootIndex = node->rootIndex;
+        fs::path relative = node->relativePath;
+        Node* parent = cachedDirectory(rootIndex, relative.parent_path());
+        auto it = std::find_if(parent->children.begin(), parent->children.end(),
+            [&](const Node& child) { return child.relativePath == relative; });
+        Node moved = std::move(*it);
+        parent->children.erase(it);
+        if (removedSnapshot) eraseCachedFile(rootIndex, ".treedb");
+        if (!moved.directory)
+        {
+            bool removedDirDb = invalidateDirDb(roots[rootIndex] / relative.parent_path());
+            if (removedDirDb && relative.filename() != ".dirdb")
+                eraseCachedFile(rootIndex, relative.parent_path() / ".dirdb");
+        }
+        updateCachedAncestors(rootIndex, relative.parent_path());
+
+        TrashRecord record{rootIndex, entryDir, entryDir / "payload", relative,
+            moved.size, moved.date, moved.directory, entryDir.filename().string(),
+            moved.symlink, moved.linkOk, moved.linkTarget};
+        rebaseNode(moved, record.payload, relative);
+        moved.name = "[" + roots[rootIndex].filename().string() + "] " + relative.string();
+        moved.root = true;
+        auto insertion = std::lower_bound(records.begin(), records.end(), record.id,
+            [](const TrashRecord& existing, const std::string& id) { return existing.id > id; });
+        size_t index = static_cast<size_t>(insertion - records.begin());
+        records.insert(insertion, std::move(record));
+        trashNodes.insert(trashNodes.begin() + static_cast<std::ptrdiff_t>(index), std::move(moved));
+        trashBytes = addSaturating(trashBytes, records[index].size);
+        status = "Trashed " + safe(relative);
     }
 
     std::optional<size_t> selectedRecordIndex() const
@@ -1065,7 +1339,7 @@ private:
             status = "Cannot create restore directory: " + ec.message();
             return;
         }
-        fs::remove(roots[record.rootIndex] / ".treedb", ec);
+        bool removedSnapshot = fs::remove(roots[record.rootIndex] / ".treedb", ec);
         if (ec)
         {
             status = "Cannot invalidate .treedb before restore: " + ec.message();
@@ -1077,10 +1351,30 @@ private:
             status = "Restore failed: " + ec.message();
             return;
         }
-        if (!record.directory) invalidateDirDb(destination.parent_path());
+        if (removedSnapshot) eraseCachedFile(record.rootIndex, ".treedb");
+        if (!record.directory)
+        {
+            bool removedDirDb = invalidateDirDb(destination.parent_path());
+            if (removedDirDb && record.originalRelative.filename() != ".dirdb")
+                eraseCachedFile(record.rootIndex, record.originalRelative.parent_path() / ".dirdb");
+        }
+        Node restored = std::move(trashNodes[*index]);
+        rebaseNode(restored, destination, record.originalRelative);
+        restored.name = destination.filename().string();
+        restored.root = false;
+        Node* parent = cachedDirectory(record.rootIndex, record.originalRelative.parent_path());
+        if (parent)
+        {
+            parent->children.push_back(std::move(restored));
+            if (sortMode == SortMode::Name) sortDirectChildren(*parent);
+            updateCachedAncestors(record.rootIndex, record.originalRelative.parent_path());
+        }
+        trashBytes = trashBytes >= record.size ? trashBytes - record.size : 0;
+        trashNodes.erase(trashNodes.begin() + static_cast<std::ptrdiff_t>(*index));
+        records.erase(records.begin() + static_cast<std::ptrdiff_t>(*index));
         fs::remove_all(record.entryDir, ec);
         status = "Restored " + safe(record.originalRelative);
-        refresh();
+        if (!parent) refresh();
     }
 
     void emptyTrash()
@@ -1110,7 +1404,10 @@ private:
             }
         }
         confirmEmpty = false;
-        refresh();
+        records.clear();
+        trashNodes.clear();
+        trashBytes = 0;
+        selected = scroll = 0;
         status = "Permanently removed " + ut1::getApproxSizeStr(removed, 2, true, false);
     }
 
